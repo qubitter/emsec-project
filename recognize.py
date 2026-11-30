@@ -1,4 +1,4 @@
-# Model: https://huggingface.co/litert-community/moonshine-tiny/resolve/main/moonshine_tiny_5s_i8.tflite
+# Model: https://huggingface.co/litert-community/wav2vec2-keyword-spotting (w2v2_frontend_fp16.tflite + w2v2_head_fp16.tflite)
 import collections
 import os
 import threading
@@ -7,15 +7,15 @@ import numpy as np
 import serial
 from scipy.signal import resample_poly
 from ai_edge_litert.interpreter import Interpreter
-from tokenizers import Tokenizer
 
 PORT = '/dev/ttyACM0' # TODO change me as needed!
 BAUDRATE = 115200          
 SAMPLES = 8192             
 FS = 50_000                
 MIC_GAIN = 1.0
-RECORD_SECONDS = 5          # the model takes at most 5 s
-MODEL = 'moonshine_tiny_5s_i8.tflite'
+SILENCE_PEAK = 20          # ADC counts; quieter windows count as silence (the model misfires on near-silence)
+FRONTEND = 'w2v2_frontend_fp16.tflite'
+HEAD = 'w2v2_head_fp16.tflite'
 
 ser = serial.Serial(PORT, BAUDRATE, timeout=1)
 ser.reset_input_buffer()
@@ -37,20 +37,11 @@ def prepare(x):
     x = np.clip(x * MIC_GAIN, -1.0, 1.0)               # TODO adjust gain as needed
     return resample_poly(x, 8, 25).astype(np.float32)  # 50 kHz -> 16 kHz
 
-def record(seconds):
-    chunks = []
-    ser.reset_input_buffer()                       # drop audio that queued up while we were busy
-    while len(chunks) * SAMPLES < seconds * FS:
-        p = read_packet()
-        if p is not None:
-            chunks.append(p)
-    return prepare(np.concatenate(chunks))
-
 def sliding_windows(window, hop):
     """Yield the most recent `window` seconds of audio, each `hop` seconds of new audio.
 
     A background thread reads the serial port nonstop, so no audio is lost while the caller is
-    busy transcribing. If the caller is slower than `hop`, it gets the newest window instead.
+    busy classifying. If the caller is slower than `hop`, it gets the newest window instead.
     """
     n_window = int(np.ceil(window * FS / SAMPLES))      # in packets
     n_hop = max(1, int(round(hop * FS / SAMPLES)))
@@ -77,37 +68,34 @@ def sliding_windows(window, hop):
             x = np.concatenate(packets)
         yield prepare(x)
 
-interp = Interpreter(MODEL, num_threads=os.cpu_count())   # default is 1 thread
-encode = interp.get_signature_runner('encode')
-decode = interp.get_signature_runner('decode')
-tokenizer = Tokenizer.from_pretrained('UsefulSensors/moonshine-tiny')
+frontend = Interpreter(FRONTEND, num_threads=os.cpu_count())   # default is 1 thread
+head = Interpreter(HEAD, num_threads=os.cpu_count())
+frontend.allocate_tensors()
+head.allocate_tensors()
 
-WINDOW = 80000                        # model input: 5 s of raw 16 kHz audio, zero-padded
-MAX_TOKENS = 64
-MASK = np.triu(np.full((MAX_TOKENS, MAX_TOKENS), -np.inf, np.float32), 1)[None, None]
-START, EOS = 1, 2
+CLIP = 16000                          # model input: 1 s of raw 16 kHz audio
+LABELS = ['yes', 'no', 'up', 'down', 'left', 'right', 'on', 'off', 'stop', 'go', '_unknown_', '_silence_']
 
-def transcribe(audio16k, max_new_tokens=MAX_TOKENS):
-    buf = np.zeros((1, WINDOW), np.float32)
-    audio16k = audio16k[-WINDOW:]                     # keep the newest 5 s
-    buf[0, :len(audio16k)] = audio16k
-    enc = encode(args_0=buf)['output_0']
-    tokens = [START]
-    while len(tokens) < min(MAX_TOKENS, 1 + max_new_tokens):
-        t = np.zeros((1, MAX_TOKENS), np.int32)
-        t[0, :len(tokens)] = tokens
-        logits = decode(args_0=enc, args_1=t, args_2=MASK)['output_0']
-        nxt = int(np.argmax(logits[0, len(tokens) - 1]))
-        if nxt == EOS:
-            break
-        tokens.append(nxt)
-    return tokenizer.decode(tokens[1:]).strip()
+def classify(audio16k):
+    """Return the keyword heard in the newest 1 s of audio (or '_silence_' / '_unknown_')."""
+    x = np.zeros((1, CLIP), np.float32)
+    audio16k = audio16k[-CLIP:]
+    if abs(audio16k).max() * 2048 / MIC_GAIN < SILENCE_PEAK:
+        return '_silence_'
+    x[0, :len(audio16k)] = audio16k
+    frontend.set_tensor(frontend.get_input_details()[0]['index'], x)
+    frontend.invoke()
+    head.set_tensor(head.get_input_details()[0]['index'],
+                    frontend.get_tensor(frontend.get_output_details()[0]['index']))
+    head.invoke()
+    return LABELS[int(np.argmax(head.get_tensor(head.get_output_details()[0]['index'])[0]))]
 
 if __name__ == '__main__':
     try:
-        while True:
-            print(f'Recording {RECORD_SECONDS} s...')
-            print('>>', transcribe(record(RECORD_SECONDS)))
+        for audio in sliding_windows(1.0, 0.25):
+            label = classify(audio)
+            if label != '_silence_':
+                print('>>', label)
     except KeyboardInterrupt:
         pass
     finally:
