@@ -33,6 +33,7 @@ def parse(text):
     return found
 
 if __name__ == '__main__':
+    print('Waking RVR...', flush=True)
     rvr.wake()
     time.sleep(2)                           # give RVR time to wake up
     rvr.set_custom_control_system_timeout(command_timeout=TIMEOUT_MS)
@@ -49,11 +50,11 @@ if __name__ == '__main__':
             else:
                 target = current
             if text and (final or text != shown):
-                print(f'{">>" if final else ".."} [peak {peak:4.0f}] {text!r}')
+                print(f'{">>" if final else ".."} [peak {peak:4.0f}] {text!r}', flush=True)
             shown = '' if final else text
             if target != current:
                 current = target
-                print(f'== now: {current} {COMMANDS[current]}')
+                print(f'== now: {current} {COMMANDS[current]}', flush=True)
             drive(*COMMANDS[current])   # resent every packet, so one lost packet can't strand the RVR
     except KeyboardInterrupt:
         pass

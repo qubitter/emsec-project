@@ -2,6 +2,7 @@
 import json
 import queue
 import threading
+import time
 import numpy as np
 import serial
 from scipy.signal import lfilter
@@ -31,7 +32,9 @@ def read_packet():
     return np.frombuffer(data, '<i2').astype(np.float32)
 
 SetLogLevel(-1)                                   # silence Kaldi's logging
+print(f'Loading {MODEL}...', flush=True)
 model = Model(MODEL)
+STATUS_SECONDS = 5         # how often listen() prints a status line
 
 def listen():
     """Stream the mic into Vosk. Yields (text, final, peak) once per packet (~0.16 s).
@@ -53,10 +56,23 @@ def listen():
     ser.reset_input_buffer()
     threading.Thread(target=reader, daemon=True).start()
     dc = np.zeros(1)                                  # DC-blocker state, carried across packets
+    print(f'Listening on {PORT}; say: {", ".join(PHRASES)}', flush=True)
+    count, loudest, since = 0, 0.0, time.time()
     while True:
-        x = packets.get()
+        try:
+            x = packets.get(timeout=STATUS_SECONDS)
+        except queue.Empty:
+            print(f'WARNING: no audio from {PORT} in {STATUS_SECONDS} s; is the Teensy streaming? '
+                  f'(bytes waiting: {ser.in_waiting})', flush=True)
+            continue
         y, dc = lfilter([1, -1], [1, -0.999], x, zi=dc)   # remove the ADC's DC offset (~8 Hz high-pass)
         peak = float(abs(y).max())
+        count += 1
+        loudest = max(loudest, peak)
+        if time.time() - since >= STATUS_SECONDS:     # expect ~6.1 packets/s (50 kHz / 8192)
+            print(f'[status] {count / (time.time() - since):.1f} packets/s, loudest {loudest:.0f} ADC counts',
+                  flush=True)
+            count, loudest, since = 0, 0.0, time.time()
         pcm = np.clip(y * 16 * MIC_GAIN, -32768, 32767).astype('<i2')   # 12-bit -> 16-bit; TODO adjust gain
         if rec.AcceptWaveform(pcm.tobytes()):
             yield json.loads(rec.Result())['text'], True, peak
