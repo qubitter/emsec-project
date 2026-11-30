@@ -3,7 +3,7 @@
 import re
 import time
 from sphero_sdk import SpheroRvrObserver
-from recognize import sliding_windows, transcribe, ser
+from recognize import sliding_windows, transcribe, ser, MIC_GAIN
 
 WINDOW_SECONDS = 3      # audio per transcription (max 5); must exceed (hop or transcription time) + longest command
 HOP_SECONDS = 0.5       # how often a new window is transcribed; shorter = faster reaction to "stop"
@@ -48,7 +48,8 @@ if __name__ == '__main__':
             if elapsed > WINDOW_SECONDS - LONGEST_WORD:
                 print(f'WARNING: transcription took {elapsed:.1f} s; increase WINDOW_SECONDS or words may be missed')
             cmd = parse(text)
-            print(f'>> {text!r} -> {cmd}')
+            peak = abs(audio).max() * 2048 / MIC_GAIN      # loudest sample in this window, in ADC counts
+            print(f'>> [peak {peak:4.0f}] {text!r} -> {cmd}')
             if cmd:
                 drive(*COMMANDS[cmd])   # resending the same command is harmless
     except KeyboardInterrupt:
