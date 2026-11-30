@@ -1,21 +1,19 @@
-# Model: https://huggingface.co/litert-community/wav2vec2-keyword-spotting (w2v2_frontend_fp16.tflite + w2v2_head_fp16.tflite)
-import collections
-import os
+# Model: https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip (unzip next to this file)
+import json
+import queue
 import threading
-import time
 import numpy as np
 import serial
-from scipy.signal import resample_poly
-from ai_edge_litert.interpreter import Interpreter
+from scipy.signal import lfilter
+from vosk import Model, KaldiRecognizer, SetLogLevel
 
 PORT = '/dev/ttyACM0' # TODO change me as needed!
-BAUDRATE = 115200          
-SAMPLES = 8192             
-FS = 50_000                
+BAUDRATE = 115200
+SAMPLES = 8192
+FS = 50_000                # Vosk resamples to 16 kHz internally
 MIC_GAIN = 1.0
-SILENCE_PEAK = 20          # ADC counts; quieter windows count as silence (the model misfires on near-silence)
-FRONTEND = 'w2v2_frontend_fp16.tflite'
-HEAD = 'w2v2_head_fp16.tflite'
+MODEL = 'vosk-model-small-en-us-0.15'
+PHRASES = ['forward', 'backward', 'turn left', 'turn right', 'stop']
 
 ser = serial.Serial(PORT, BAUDRATE, timeout=1)
 ser.reset_input_buffer()
@@ -32,70 +30,48 @@ def read_packet():
         return None
     return np.frombuffer(data, '<i2').astype(np.float32)
 
-def prepare(x):
-    x = (x - x.mean()) / 2048.0                    # 12-bit ADC centered at 0 -> [-1, 1]
-    x = np.clip(x * MIC_GAIN, -1.0, 1.0)               # TODO adjust gain as needed
-    return resample_poly(x, 8, 25).astype(np.float32)  # 50 kHz -> 16 kHz
+SetLogLevel(-1)                                   # silence Kaldi's logging
+model = Model(MODEL)
 
-def sliding_windows(window, hop):
-    """Yield the most recent `window` seconds of audio, each `hop` seconds of new audio.
+def listen():
+    """Stream the mic into Vosk. Yields (text, final, peak) once per packet (~0.16 s).
 
-    A background thread reads the serial port nonstop, so no audio is lost while the caller is
-    busy classifying. If the caller is slower than `hop`, it gets the newest window instead.
+    `text` is Vosk's best guess so far for the current utterance (final=False), or its final answer
+    once the utterance ends (final=True). It only contains PHRASES words or '[unk]'. `peak` is the
+    loudest sample in the packet, in ADC counts. A background thread reads the serial port nonstop,
+    so no audio is lost while Vosk is busy.
     """
-    n_window = int(np.ceil(window * FS / SAMPLES))      # in packets
-    n_hop = max(1, int(round(hop * FS / SAMPLES)))
-    packets = collections.deque(maxlen=n_window)
-    count = [0]                                          # packets received so far
-    lock = threading.Lock()
+    rec = KaldiRecognizer(model, FS, json.dumps(PHRASES + ['[unk]']))
+    packets = queue.Queue()
 
     def reader():
         while True:
             p = read_packet()
             if p is not None:
-                with lock:
-                    packets.append(p)
-                    count[0] += 1
+                packets.put(p)
 
     ser.reset_input_buffer()
     threading.Thread(target=reader, daemon=True).start()
-    seen = 0
+    dc = np.zeros(1)                                  # DC-blocker state, carried across packets
     while True:
-        while count[0] < max(seen + n_hop, n_window):
-            time.sleep(0.01)
-        with lock:
-            seen = count[0]
-            x = np.concatenate(packets)
-        yield prepare(x)
-
-frontend = Interpreter(FRONTEND, num_threads=os.cpu_count())   # default is 1 thread
-head = Interpreter(HEAD, num_threads=os.cpu_count())
-frontend.allocate_tensors()
-head.allocate_tensors()
-
-CLIP = 16000                          # model input: 1 s of raw 16 kHz audio
-LABELS = ['yes', 'no', 'up', 'down', 'left', 'right', 'on', 'off', 'stop', 'go', '_unknown_', '_silence_']
-
-def classify(audio16k):
-    """Return the keyword heard in the newest 1 s of audio (or '_silence_' / '_unknown_')."""
-    x = np.zeros((1, CLIP), np.float32)
-    audio16k = audio16k[-CLIP:]
-    if abs(audio16k).max() * 2048 / MIC_GAIN < SILENCE_PEAK:
-        return '_silence_'
-    x[0, :len(audio16k)] = audio16k
-    frontend.set_tensor(frontend.get_input_details()[0]['index'], x)
-    frontend.invoke()
-    head.set_tensor(head.get_input_details()[0]['index'],
-                    frontend.get_tensor(frontend.get_output_details()[0]['index']))
-    head.invoke()
-    return LABELS[int(np.argmax(head.get_tensor(head.get_output_details()[0]['index'])[0]))]
+        x = packets.get()
+        y, dc = lfilter([1, -1], [1, -0.999], x, zi=dc)   # remove the ADC's DC offset (~8 Hz high-pass)
+        peak = float(abs(y).max())
+        pcm = np.clip(y * 16 * MIC_GAIN, -32768, 32767).astype('<i2')   # 12-bit -> 16-bit; TODO adjust gain
+        if rec.AcceptWaveform(pcm.tobytes()):
+            yield json.loads(rec.Result())['text'], True, peak
+        else:
+            yield json.loads(rec.PartialResult())['partial'], False, peak
 
 if __name__ == '__main__':
     try:
-        for audio in sliding_windows(1.0, 0.25):
-            label = classify(audio)
-            if label != '_silence_':
-                print('>>', label)
+        last = None
+        for text, final, peak in listen():
+            if final and text:
+                print(f'>> [peak {peak:4.0f}] {text}')
+            elif not final and text and text != last:
+                print(f'.. [peak {peak:4.0f}] {text}')
+            last = None if final else text
     except KeyboardInterrupt:
         pass
     finally:

@@ -1,4 +1,4 @@
-ai-edge-litert==2.3.0
+vosk==0.3.45
 numpy==2.5.5
 pyserial==3.5
 scipy==1.18.1
