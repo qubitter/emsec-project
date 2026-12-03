@@ -13,10 +13,11 @@
 # both mics' recognizers heard the same command at about the same time, and the two signals match
 # (a real voice reaches both mics; light aimed at one mic doesn't reach the other).
 #
-# Without dual-mic mode, mic 1 alone drives the robot.
+# Without dual-mic mode, mic 1 alone drives the robot and mic 2's speech isn't recognized at all.
 import collections
 import time
 from sphero_sdk import SpheroRvrObserver
+from sphero_sdk.observer.client.dal.serial_observer_port import SerialObserverPort
 from recognize import listen, correlation, ser
 from jumpers import Jumper
 
@@ -39,6 +40,25 @@ COMMANDS = {            # phrase: (linear velocity m/s, yaw rate deg/s)
     'turn left':  (0, TURN_RATE),
     'turn right': (0, -TURN_RATE),
 }
+
+# The SDK's serial thread (SerialObserverPort.__serial_rw) polls the RVR's UART in a loop with no
+# pause. That uses a whole core and keeps Python's GIL nearly all the time, starving this program's
+# own threads: the Teensy reader falls behind (the Teensy then drops data: bad packets) and so does
+# recognition (fewer packets/s). Replace it, before the RVR is opened, with the same loop plus a
+# short sleep. Writes are only a few per second, and the RVR's 115200-baud replies fit easily in
+# the kernel's buffer between polls.
+SDK_POLL_SECONDS = 0.002
+
+def _serial_rw_with_sleep(port):
+    while port._SerialObserverPort__running:
+        port._SerialObserverPort__write_bytes()
+        port._SerialObserverPort__read_bytes()
+        time.sleep(SDK_POLL_SECONDS)
+
+if hasattr(SerialObserverPort, '_SerialObserverPort__serial_rw'):
+    SerialObserverPort._SerialObserverPort__serial_rw = _serial_rw_with_sleep
+else:
+    print('WARNING: Sphero SDK layout changed; its serial thread may still busy-wait', flush=True)
 
 rvr = SpheroRvrObserver()
 
@@ -95,7 +115,8 @@ if __name__ == '__main__':
     current = 'stop'
     n_mics, shown, utt, votes, history = 0, [], [], [], collections.deque(maxlen=HISTORY_PACKETS)
     try:
-        for n, heard in enumerate(listen()):            # n counts packets
+        # Mic 2 is only recognized in dual-mic mode; otherwise mic 1 alone drives, so it's not needed.
+        for n, heard in enumerate(listen(use_mic2=lambda: mode['dual-mic'])):   # n counts packets
             if time.time() - checked >= SWITCH_CHECK_SECONDS:
                 checked = time.time()
                 for name, j in jumpers.items():

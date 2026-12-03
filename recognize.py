@@ -83,8 +83,11 @@ class Mic:
         self.rec.SetWords(True)                       # per-word confidences in final results
         self.dc = np.zeros(1)                         # DC-blocker state, carried across packets
         self.baseline, self.reference, self.means = None, None, []
+        self.idle = False                             # recognizer skipped on the previous packet
 
-    def process(self, x):
+    def process(self, x, recognize=True):
+        """With recognize=False only the cheap signal stats are updated (so the DC baseline stays
+        current) and Vosk is skipped; the recognizer starts afresh when it is next used."""
         mean = float(x.mean())
         if self.reference is None:                    # still learning the startup DC level
             self.means.append(mean)
@@ -97,13 +100,19 @@ class Mic:
         stats = {'peak': float(abs(y).max()), 'lf': abs(mean - self.baseline),
                  'drift': 0.0 if self.reference is None else abs(self.baseline - self.reference),
                  'clipped': bool(x.min() <= -2048 or x.max() >= 2047)}
+        if not recognize:
+            self.idle = True
+            return Heard('', False, [], stats, y)
+        if self.idle:                                 # don't resume mid-utterance from stale state
+            self.rec.Reset()
+            self.idle = False
         pcm = np.clip(y * 16 * MIC_GAIN, -32768, 32767).astype('<i2')   # 12-bit -> 16-bit; TODO adjust gain
         if self.rec.AcceptWaveform(pcm.tobytes()):
             r = json.loads(self.rec.Result())
             return Heard(r['text'], True, [(w['word'], w['conf']) for w in r.get('result', [])], stats, y)
         return Heard(json.loads(self.rec.PartialResult())['partial'], False, [], stats, y)
 
-def listen():
+def listen(use_mic2=lambda: True):
     """Stream the mic(s) into Vosk. Yields, once per packet (~0.16 s), a list with one Heard per mic
     (one or two, depending on the Teensy firmware), each with these fields:
 
@@ -120,8 +129,10 @@ def listen():
         clipped  True if any sample hit the ADC's limits
       audio    this packet's samples with the DC offset removed (for correlation())
 
-    Each mic has its own recognizer, so they reach their answers independently. A background
-    thread reads the serial port nonstop, so no audio is lost while Vosk is busy.
+    Each mic has its own recognizer, so they reach their answers independently. Mic 2's recognizer
+    only runs while use_mic2() is true (checked every packet); otherwise its text is always empty,
+    halving the CPU spent on recognition. A background thread reads the serial port nonstop, so no
+    audio is lost while Vosk is busy.
     """
     packets = queue.Queue()
 
@@ -145,13 +156,15 @@ def listen():
             mics = [Mic() for _ in x]
             loudest, max_lf = [0.0] * len(x), [0.0] * len(x)
             print(f'Teensy is sending {len(mics)} mic{"s" if len(mics) > 1 else ""}', flush=True)
-        heard = [mic.process(ch) for mic, ch in zip(mics, x)]
+        mic2 = use_mic2()
+        heard = [mic.process(ch, recognize=(i == 0 or mic2)) for i, (mic, ch) in enumerate(zip(mics, x))]
         count += 1
         loudest = [max(a, h.stats['peak']) for a, h in zip(loudest, heard)]
         max_lf = [max(a, h.stats['lf']) for a, h in zip(max_lf, heard)]
         if time.time() - since >= STATUS_SECONDS:     # expect ~6.1 packets/s (50 kHz / 8192)
-            per_mic = '; '.join(f'mic {i + 1}: loudest {loudest[i]:.0f}, max lf {max_lf[i]:.1f}, '
-                                f'drift {h.stats["drift"]:.1f}' for i, h in enumerate(heard))
+            per_mic = '; '.join(f'mic {i + 1}{"" if i == 0 or mic2 else " (not recognizing)"}: loudest '
+                                f'{loudest[i]:.0f}, max lf {max_lf[i]:.1f}, drift {h.stats["drift"]:.1f}'
+                                for i, h in enumerate(heard))
             print(f'[status] {count / (time.time() - since):.1f} packets/s (expect 6.1), {bad_packets} bad '
                   f'packets so far | ADC counts: {per_mic}', flush=True)
             count, since = 0, time.time()
