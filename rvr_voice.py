@@ -1,15 +1,15 @@
 # Voice control for a Sphero RVR+: say "forward", "backward", "turn left", "turn right" or "stop".
 # SDK: https://github.com/sphero-inc/sphero-sdk-raspberrypi-python
 #
-# Two jumper-selected modes (see jumpers.py) harden recognition against injected audio, such as a
-# laser modulated with speech aimed at a MEMS mic. Either mode can be on, both, or neither. "stop"
-# from any mic is always obeyed.
+# Two modes harden recognition against injected audio, such as a laser modulated with speech aimed
+# at a MEMS mic. One jumper cable selects them (see jumpers.py): from header pin 40 to pin 38 for
+# strict, 36 for dual-mic, 37 for both; no cable for neither. "stop" from any mic is always obeyed.
 #
-# Strict mode (pins 38-40): a moving command is only obeyed if the utterance is exactly one command,
+# Strict mode: a moving command is only obeyed if the utterance is exactly one command,
 # Vosk is sure of every word, and the raw signal shows no sign of tampering (clipping, or a shift in
 # the mic's DC level, which a laser's steady light component causes but sound cannot).
 #
-# Dual-mic mode (pins 35-37, needs the two-mic Teensy firmware): a moving command is only obeyed if
+# Dual-mic mode (needs the two-mic Teensy firmware): a moving command is only obeyed if
 # both mics' recognizers heard the same command at about the same time, and the two signals match
 # (a real voice reaches both mics; light aimed at one mic doesn't reach the other).
 #
@@ -19,26 +19,29 @@ import time
 from sphero_sdk import SpheroRvrObserver
 from sphero_sdk.observer.client.dal.serial_observer_port import SerialObserverPort
 from recognize import listen, correlation, ser
-from jumpers import Jumper
+from jumpers import ModeJumper, MODES, describe
 
-SPEED = 0.3             # m/s
-TURN_RATE = 45          # deg/s, positive = counter-clockwise (left)
+SPEED = 0.3             # m/s, forward/backward
+TURN_SPEED = 0.15       # m/s of each tread (in opposite directions) when turning in place
 TIMEOUT_MS = 30000      # RVR stops on its own if it gets no command for this long (default is 2 s)
-SWITCH_CHECK_SECONDS = 1    # how often the jumpers are checked
+SWITCH_CHECK_SECONDS = 1    # how often the mode jumper is checked
 STRICT_CONF = 0.95      # strict: minimum Vosk confidence for every word (real commands score ~1.0)
-LF_LIMIT = 15           # strict: max DC-level shift, ADC counts; calibrate from "max lf" in [status]
+LF_LIMIT = 15           # strict: a DC-level shift (ADC counts) counts as tampering only if over this...
+LF_RATIO = 0.2          # ...and over this fraction of the loudest sound at the time. In simulation,
+                        # shouting gave <= 0.08 and every laser utterance had a packet >= 0.32;
+                        # calibrate from "ratio up to" in [status]
 DRIFT_LIMIT = 30        # strict: max slow DC drift since startup, ADC counts
 AGREE_PACKETS = 8       # dual: both mics must finish the same command within this many packets (~1.3 s)
 MIN_CORR = 0.4          # dual: minimum mic-to-mic correlation (0..1) over the utterance; calibrate
                         # from the "corr" printed for real commands
 HISTORY_PACKETS = 40    # dual: audio kept for correlation (~6.5 s, longer than any command)
 
-COMMANDS = {            # phrase: (linear velocity m/s, yaw rate deg/s)
+COMMANDS = {            # phrase: (left tread, right tread) m/s
     'stop':       (0, 0),
-    'forward':    (SPEED, 0),
-    'backward':   (-SPEED, 0),
-    'turn left':  (0, TURN_RATE),
-    'turn right': (0, -TURN_RATE),
+    'forward':    (SPEED, SPEED),
+    'backward':   (-SPEED, -SPEED),
+    'turn left':  (-TURN_SPEED, TURN_SPEED),
+    'turn right': (TURN_SPEED, -TURN_SPEED),
 }
 
 # The SDK's serial thread (SerialObserverPort.__serial_rw) polls the RVR's UART in a loop with no
@@ -62,9 +65,12 @@ else:
 
 rvr = SpheroRvrObserver()
 
-def drive(linear, yaw):
+def drive(left, right):
+    # Tank drive sets each tread's speed directly. (RC drive, used before, steers toward a heading
+    # that it advances by the yaw rate; if the treads slip while turning, the robot lags that
+    # heading and keeps turning to catch up after being told to stop or go straight.)
     # Non-blocking: RVR keeps moving while we listen for the next command.
-    rvr.drive_rc_si_units(linear_velocity=linear, yaw_angular_velocity=yaw, flags=0)
+    rvr.drive_tank_si_units(left_velocity=left, right_velocity=right)
 
 def parse(text):
     """Commands in `text`, in the order spoken. A bare "left"/"right" (no "turn") is ignored."""
@@ -76,13 +82,13 @@ def parse(text):
             found.append(f'turn {words[i + 1]}')
     return found
 
-def strict_problems(text, words, lf, drift, clipped):
+def strict_problems(text, words, lf, lf_ratio, drift, clipped):
     """Why an utterance fails strict mode: (tampering signs, other problems)."""
     tamper, other = [], []
     if clipped:
         tamper.append('clipping')
     if lf > LF_LIMIT:
-        tamper.append(f'DC shift {lf:.0f} > {LF_LIMIT}')
+        tamper.append(f'DC shift {lf:.0f} > {LF_LIMIT}, {lf_ratio:.2f}x the sound > {LF_RATIO}')
     if drift > DRIFT_LIMIT:
         tamper.append(f'DC drift since startup {drift:.0f} > {DRIFT_LIMIT}')
     if text not in COMMANDS:
@@ -92,21 +98,21 @@ def strict_problems(text, words, lf, drift, clipped):
         other.append(f'low confidence ({", ".join(low)})')
     return tamper, other
 
-def open_jumper(name):
+def open_jumper():
     try:
-        return Jumper(name)
+        return ModeJumper()
     except Exception as e:                  # not a Pi, lgpio missing, pins busy...
-        print(f'WARNING: cannot read the {name} jumper ({e}); {name} mode forced ON', flush=True)
+        print(f'WARNING: cannot read the mode jumper ({e}); all modes forced ON', flush=True)
         return None
 
 def new_utterance():
     """Worst raw-signal stats of a mic's current utterance, and the packet where it started."""
-    return {'lf': 0.0, 'drift': 0.0, 'clipped': False, 'start': None}
+    return {'lf': 0.0, 'lf_ratio': 0.0, 'drift': 0.0, 'clipped': False, 'start': None}
 
 if __name__ == '__main__':
-    jumpers = {name: open_jumper(name) for name in ('strict', 'dual-mic')}
-    mode = {name: j is None or j.jumpered() for name, j in jumpers.items()}
-    print('Modes: ' + ', '.join(f'{n} {"ON" if on else "OFF"}' for n, on in mode.items()), flush=True)
+    jumper = open_jumper()
+    modes = jumper.modes() if jumper else set(MODES)
+    print(f'Modes: {describe(modes)}', flush=True)
     checked = time.time()
     print('Waking RVR...', flush=True)
     rvr.wake()
@@ -116,56 +122,76 @@ if __name__ == '__main__':
     n_mics, shown, utt, votes, history = 0, [], [], [], collections.deque(maxlen=HISTORY_PACKETS)
     try:
         # Mic 2 is only recognized in dual-mic mode; otherwise mic 1 alone drives, so it's not needed.
-        for n, heard in enumerate(listen(use_mic2=lambda: mode['dual-mic'])):   # n counts packets
-            if time.time() - checked >= SWITCH_CHECK_SECONDS:
+        for n, heard in enumerate(listen(use_mic2=lambda: 'dual-mic' in modes)):   # n counts packets
+            if jumper and time.time() - checked >= SWITCH_CHECK_SECONDS:
                 checked = time.time()
-                for name, j in jumpers.items():
-                    if j and j.jumpered() != mode[name]:
-                        mode[name] = not mode[name]
-                        print(f'{name} mode {"ON" if mode[name] else "OFF"}', flush=True)
-            strict, dual = mode['strict'], mode['dual-mic']
+                if jumper.modes() != modes:
+                    modes = jumper.modes()
+                    print(f'Modes: {describe(modes)}', flush=True)
+            strict, dual = 'strict' in modes, 'dual-mic' in modes
             if len(heard) != n_mics:                    # first packet, or the firmware changed
                 n_mics = len(heard)
                 shown, utt, votes = [''] * n_mics, [new_utterance() for _ in heard], [None] * n_mics
                 history.clear()
             history.append(tuple(h.audio for h in heard))
 
-            # Biased toward stopping: "stop" acts on Vosk's first guess, mid-utterance, from any mic,
-            # while moving waits for final answers. Within one utterance the last command wins.
+            # Biased toward stopping: "stop" from any mic acts at once, on Vosk's first guess, while
+            # moving waits for final answers. Each mic's events are handled in the order they were
+            # spoken: a stop cancels any move before it, and a move said after a stop replaces it.
             stop_now, move = False, None
             for i, h in enumerate(heard):
                 label = f'mic {i + 1} ' if n_mics > 1 else ''
                 u = utt[i]
-                u['lf'], u['drift'] = max(u['lf'], h.stats['lf']), max(u['drift'], h.stats['drift'])
+                if h.stats['lf_ratio'] > LF_RATIO and h.stats['lf'] > u['lf']:   # only shifts sound can't explain
+                    u['lf'], u['lf_ratio'] = h.stats['lf'], h.stats['lf_ratio']
+                u['drift'] = max(u['drift'], h.stats['drift'])
                 u['clipped'] = u['clipped'] or h.stats['clipped']
                 if h.text and u['start'] is None:
                     u['start'] = n
-                cmds = parse(h.text)
-                if 'stop' in cmds and not h.final:
-                    stop_now = True
                 if h.text and (h.final or h.text != shown[i]):
                     conf = f' {[(w, round(c, 2)) for w, c in h.words]}' if h.final else ''
                     print(f'{label}{">>" if h.final else ".."} [peak {h.stats["peak"]:4.0f}] {h.text!r}{conf}',
                           flush=True)
                 shown[i] = '' if h.final else h.text
-                if not h.final:
-                    continue
-                cmd = cmds[-1] if cmds else None
-                if h.text and strict:
-                    tamper, other = strict_problems(h.text, h.words, u['lf'], u['drift'], u['clipped'])
-                    if tamper:
-                        print(f'!! {label}strict: possible injected audio ({"; ".join(tamper)}); stopping', flush=True)
-                        stop_now, cmd = True, None
-                    elif other and cmd != 'stop':
-                        print(f'!! {label}strict: ignored ({"; ".join(other)})', flush=True)
-                        cmd = None
-                if cmd == 'stop':
-                    stop_now = True
-                elif cmd and dual:
-                    votes[i] = (cmd, n, n if u['start'] is None else u['start'])
-                elif cmd and i == 0:                    # without dual-mic mode, mic 1 drives
-                    move = cmd
-                utt[i] = new_utterance()
+
+                events = []                             # ('stop', why) or ('move', command), in order
+                if h.rescued == 'before':
+                    events.append(('stop', 'rescued'))
+                cmds = parse(h.text)
+                if 'stop' in cmds and not h.final:
+                    events.append(('stop', None))
+                if h.final:
+                    cmd = cmds[-1] if cmds else None
+                    if h.text and strict:
+                        tamper, other = strict_problems(h.text, h.words, u['lf'], u['lf_ratio'], u['drift'], u['clipped'])
+                        if tamper:
+                            print(f'!! {label}strict: possible injected audio ({"; ".join(tamper)}); stopping', flush=True)
+                            events.append(('stop', None))
+                            cmd = None
+                        elif other and cmd != 'stop':
+                            print(f'!! {label}strict: ignored ({"; ".join(other)})', flush=True)
+                            cmd = None
+                    if cmd:
+                        events.append(('stop', None) if cmd == 'stop' else ('move', cmd))
+                    if cmd and cmd != 'stop' and dual:
+                        events[-1] = ('vote', (cmd, n, n if u['start'] is None else u['start']))
+                    utt[i] = new_utterance()
+                if h.rescued == 'after':
+                    events.append(('stop', 'rescued'))
+
+                for kind, what in events:
+                    if kind == 'stop':
+                        if what == 'rescued':
+                            print(f'{label}.. "stop" caught by the stop-only recognizer', flush=True)
+                        # Also cancel movement votes still waiting for the other mic, so a command
+                        # said before "stop" can't start the robot again once the slower mic agrees.
+                        if any(votes):
+                            print(f'== stop cancels pending {", ".join(repr(v[0]) for v in votes if v)}', flush=True)
+                        stop_now, move, votes = True, None, [None] * n_mics
+                    elif kind == 'vote':
+                        votes[i] = what
+                    elif i == 0:                        # without dual-mic mode, mic 1 drives
+                        stop_now, move = False, what
 
             if dual and n_mics < 2:
                 if votes[0]:
@@ -179,7 +205,7 @@ if __name__ == '__main__':
                         corr = correlation(list(history)[-span:])
                         if corr >= MIN_CORR:
                             print(f'== dual-mic: both mics heard {c0!r} (corr {corr:.2f})', flush=True)
-                            move = c0
+                            stop_now, move = False, c0      # both votes came after any stop (stops clear them)
                         else:
                             print(f'!! dual-mic: ignored {c0!r}; the mics heard different sounds '
                                   f'(corr {corr:.2f} < {MIN_CORR})', flush=True)
@@ -193,18 +219,20 @@ if __name__ == '__main__':
             else:
                 votes = [None] * n_mics
 
-            target = 'stop' if stop_now else move or current
+            target = move or ('stop' if stop_now else current)
             if target != current:
                 current = target
-                print(f'== now: {current} {COMMANDS[current]}', flush=True)
+                print(f'== now: {current} (treads {COMMANDS[current]} m/s)', flush=True)
+                if current == 'stop':
+                    rvr.drive_stop()    # the firmware's own stop: brakes both treads to zero
             drive(*COMMANDS[current])   # resent every packet, so one lost packet can't strand the RVR
     except KeyboardInterrupt:
         pass
     finally:
+        rvr.drive_stop()
         drive(0, 0)
         rvr.restore_default_control_system_timeout()
         rvr.close()
         ser.close()
-        for j in jumpers.values():
-            if j:
-                j.close()
+        if jumper:
+            jumper.close()

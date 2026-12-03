@@ -29,6 +29,7 @@ except serial.SerialException as e:
     raise SystemExit(f'Cannot open {PORT}: {e}\nIs another program using it? Check with: fuser -v {PORT}')
 ser.reset_input_buffer()
 bad_packets = 0                                   # false syncs rejected so far
+READ_BLOCK = 4096                                 # bytes per serial read (~20 ms of two-mic audio)
 
 def read_packets():
     """Yield each packet from the Teensy as a (mics, SAMPLES) float32 array of ADC counts,
@@ -43,7 +44,10 @@ def read_packets():
     global bad_packets
     buf = bytearray()
     while True:
-        buf += ser.read(max(1, min(ser.in_waiting, 1 << 16)))   # whatever has arrived, in bulk
+        # Read in big blocks: pyserial waits until READ_BLOCK bytes are in (or the 1 s timeout). Reading
+        # whatever has just arrived meant thousands of tiny reads a second, and the Python overhead of
+        # each made this thread fall behind the Teensy, which then drops data (bad packets).
+        buf += ser.read(READ_BLOCK)
         while True:
             m = SYNC.search(buf)
             if not m:
@@ -71,24 +75,46 @@ BASELINE_ALPHA = 0.01      # per packet; the DC baseline follows slow drift (~16
 BASELINE_FOLLOW = 5        # ...but only drift smaller than this (ADC counts), so a sudden shift can't
                            # be absorbed into it
 STARTUP_PACKETS = 12       # the first ~2 s set the reference DC level (keep lasers off the mic then!)
+# The DC level is a Hann-weighted average. A plain average over a packet doesn't span a whole number
+# of voice cycles, so a loud voice leaks into it (about 1/50 of its amplitude at 100 Hz: a shout
+# could read 25 counts); the taper cuts that leakage ~100-fold for voice frequencies.
+DC_WINDOW = np.hanning(SAMPLES) / np.hanning(SAMPLES).sum()
 
 # What one mic heard in one packet; see listen()
-Heard = collections.namedtuple('Heard', 'text final words stats audio')
+Heard = collections.namedtuple('Heard', 'text final words stats audio rescued')
+
+# Vosk ends an utterance after ~0.5 s of what it decides is silence, and can decide that partway
+# into the next word: "turn left", then "stop" 0.3 s later, can end the utterance inside "stop" (its
+# quiet "s" counted as silence), and the leftover "-op" is then too short to recognize, so the stop
+# is lost. To catch that, whenever an utterance ends, a second recognizer that only knows "stop"
+# decodes the audio after its last word plus the next RESCUE_SECONDS. It can only ever report a stop,
+# never a movement. (Re-feeding that audio to the main recognizer instead also rescues the word, but
+# it sometimes re-decodes an earlier command and repeats it out of order, e.g. "backward, forward"
+# became "backward, forward, backward".)
+RESCUE_SECONDS = 1.3       # how long the stop-only recognizer keeps listening after an utterance
+TAIL_MAX = 1.5             # seconds of audio kept for it (the most that can follow the last word)
+TAIL_SKIP = 0.15           # seconds after the last word's end it doesn't hear: Vosk's end times run
+                           # a little early, and the word's own ending must not be decoded as "stop"
 
 class Mic:
-    """One microphone's signal processing and recognizer."""
+    """One microphone's signal processing and recognizers."""
 
     def __init__(self):
         self.rec = KaldiRecognizer(model, FS, json.dumps(PHRASES + ['[unk]']))
         self.rec.SetWords(True)                       # per-word confidences in final results
+        self.rescue = KaldiRecognizer(model, FS, json.dumps(['stop', '[unk]']))
+        self.rescue_left = 0                          # packets the stop-only recognizer still hears
         self.dc = np.zeros(1)                         # DC-blocker state, carried across packets
         self.baseline, self.reference, self.means = None, None, []
         self.idle = False                             # recognizer skipped on the previous packet
+        self.prev = None                              # previous packet (raw, DC-removed), for the DC check
+        self.fed = 0                                  # samples given to the recognizer since (re)start
+        self.recent = collections.deque()             # the newest of those, up to TAIL_MAX s
 
     def process(self, x, recognize=True):
         """With recognize=False only the cheap signal stats are updated (so the DC baseline stays
         current) and Vosk is skipped; the recognizer starts afresh when it is next used."""
-        mean = float(x.mean())
+        mean = float(x @ DC_WINDOW)
         if self.reference is None:                    # still learning the startup DC level
             self.means.append(mean)
             self.baseline = float(np.median(self.means))
@@ -97,20 +123,59 @@ class Mic:
         elif abs(mean - self.baseline) < BASELINE_FOLLOW:
             self.baseline += BASELINE_ALPHA * (mean - self.baseline)
         y, self.dc = lfilter([1, -1], [1, -0.999], x, zi=self.dc)   # remove the ADC's DC offset (~8 Hz high-pass)
-        stats = {'peak': float(abs(y).max()), 'lf': abs(mean - self.baseline),
+        # DC shift from the baseline, over this packet and over a window straddling the previous one
+        # (so a short shift at a packet boundary isn't missed), and that shift relative to the loudest
+        # sound in the same window.
+        windows = [(mean, float(abs(y).max()))]
+        if self.prev is not None:
+            h = SAMPLES // 2
+            windows.append((float(np.concatenate([self.prev[0][h:], x[:h]]) @ DC_WINDOW),
+                            float(max(abs(self.prev[1][h:]).max(), abs(y[:h]).max()))))
+        self.prev = (x, y)
+        shifts = [(abs(m - self.baseline), abs(m - self.baseline) / max(pk, 1.0)) for m, pk in windows]
+        stats = {'peak': float(abs(y).max()), 'lf': max(s for s, _ in shifts),
+                 'lf_ratio': max(q for _, q in shifts),
                  'drift': 0.0 if self.reference is None else abs(self.baseline - self.reference),
                  'clipped': bool(x.min() <= -2048 or x.max() >= 2047)}
         if not recognize:
             self.idle = True
-            return Heard('', False, [], stats, y)
+            return Heard('', False, [], stats, y, None)
         if self.idle:                                 # don't resume mid-utterance from stale state
             self.rec.Reset()
-            self.idle = False
+            self.fed, self.idle, self.rescue_left = 0, False, 0
+            self.recent.clear()
         pcm = np.clip(y * 16 * MIC_GAIN, -32768, 32767).astype('<i2')   # 12-bit -> 16-bit; TODO adjust gain
-        if self.rec.AcceptWaveform(pcm.tobytes()):
-            r = json.loads(self.rec.Result())
-            return Heard(r['text'], True, [(w['word'], w['conf']) for w in r.get('result', [])], stats, y)
-        return Heard(json.loads(self.rec.PartialResult())['partial'], False, [], stats, y)
+        self.fed += len(pcm)
+        self.recent.append(pcm)
+        while len(self.recent) > 1 and sum(map(len, self.recent)) - len(self.recent[0]) >= TAIL_MAX * FS:
+            self.recent.popleft()
+
+        # A stop the stop-only recognizer catches here was cut off at the start of the utterance now
+        # in progress, so it came before anything that utterance contains.
+        rescued = 'before' if self.rescue_left and self._rescue_hears_stop(pcm) else None
+        if not self.rec.AcceptWaveform(pcm.tobytes()):
+            return Heard(json.loads(self.rec.PartialResult())['partial'], False, [], stats, y, rescued)
+        r = json.loads(self.rec.Result())
+        words = r.get('result', [])
+        self.rescue_left = 0
+        if words and words[-1]['word'] != 'stop':     # start the stop-only recognizer on the tail
+            self.rescue.Reset()
+            self.rescue_left = int(np.ceil(RESCUE_SECONDS * FS / SAMPLES))
+            tail = min(self.fed - int((words[-1]['end'] + TAIL_SKIP) * FS), int(TAIL_MAX * FS))
+            if tail > 0 and self._rescue_hears_stop(np.concatenate(self.recent)[-tail:], count=False):
+                rescued = 'after'                     # came after this utterance's last word
+        return Heard(r['text'], True, [(w['word'], w['conf']) for w in words], stats, y, rescued)
+
+    def _rescue_hears_stop(self, pcm, count=True):
+        if count:
+            self.rescue_left -= 1
+        if self.rescue.AcceptWaveform(pcm.tobytes()):
+            heard = 'stop' in json.loads(self.rescue.Result())['text'].split()
+        else:
+            heard = 'stop' in json.loads(self.rescue.PartialResult())['partial'].split()
+        if heard:
+            self.rescue_left = 0                      # done; one stop is enough
+        return heard
 
 def listen(use_mic2=lambda: True):
     """Stream the mic(s) into Vosk. Yields, once per packet (~0.16 s), a list with one Heard per mic
@@ -121,13 +186,18 @@ def listen(use_mic2=lambda: True):
       words    on a final answer, (word, confidence 0..1) pairs; otherwise empty
       stats    this packet's raw signal, in ADC counts:
         peak     loudest sample after removing the DC offset
-        lf       how far the packet's average level is from its baseline; speech and sound
-                 average out to ~0 over a packet, so a shift means something else is acting on the
-                 mic (a laser's steady light component does this)
+        lf       how far the packet's average (DC) level is from its baseline; sound averages out
+                 to ~0, so a shift means something else is acting on the mic (a laser's steady light
+                 component does this)
+        lf_ratio that shift divided by the loudest sound in the same window. A laser's DC bias is
+                 about as big as the speech it carries (its brightness can't go negative), so ~1 or
+                 more; what loud sound leaks into the average is a few percent at most
         drift    how far the baseline itself has moved since startup, which catches a shift that
                  was ramped up slowly enough for the baseline to follow
         clipped  True if any sample hit the ADC's limits
       audio    this packet's samples with the DC offset removed (for correlation())
+      rescued  if the stop-only recognizer heard a "stop" the main one missed (see RESCUE_SECONDS):
+               'before' if it came before anything in `text`, 'after' if after; otherwise None
 
     Each mic has its own recognizer, so they reach their answers independently. Mic 2's recognizer
     only runs while use_mic2() is true (checked every packet); otherwise its text is always empty,
@@ -144,7 +214,7 @@ def listen(use_mic2=lambda: True):
     threading.Thread(target=reader, daemon=True).start()
     mics = []
     print(f'Listening on {PORT}; say: {", ".join(PHRASES)}', flush=True)
-    count, loudest, max_lf, since = 0, [], [], time.time()
+    count, loudest, max_lf, max_ratio, since = 0, [], [], [], time.time()
     while True:
         try:
             x = packets.get(timeout=STATUS_SECONDS)
@@ -154,21 +224,22 @@ def listen(use_mic2=lambda: True):
             continue
         if len(x) != len(mics):                       # first packet, or the firmware changed
             mics = [Mic() for _ in x]
-            loudest, max_lf = [0.0] * len(x), [0.0] * len(x)
+            loudest, max_lf, max_ratio = [0.0] * len(x), [0.0] * len(x), [0.0] * len(x)
             print(f'Teensy is sending {len(mics)} mic{"s" if len(mics) > 1 else ""}', flush=True)
         mic2 = use_mic2()
         heard = [mic.process(ch, recognize=(i == 0 or mic2)) for i, (mic, ch) in enumerate(zip(mics, x))]
         count += 1
         loudest = [max(a, h.stats['peak']) for a, h in zip(loudest, heard)]
         max_lf = [max(a, h.stats['lf']) for a, h in zip(max_lf, heard)]
+        max_ratio = [max(a, h.stats['lf_ratio']) for a, h in zip(max_ratio, heard)]
         if time.time() - since >= STATUS_SECONDS:     # expect ~6.1 packets/s (50 kHz / 8192)
             per_mic = '; '.join(f'mic {i + 1}{"" if i == 0 or mic2 else " (not recognizing)"}: loudest '
-                                f'{loudest[i]:.0f}, max lf {max_lf[i]:.1f}, drift {h.stats["drift"]:.1f}'
+                                f'{loudest[i]:.0f}, max lf {max_lf[i]:.1f} (ratio up to {max_ratio[i]:.2f}), drift {h.stats["drift"]:.1f}'
                                 for i, h in enumerate(heard))
             print(f'[status] {count / (time.time() - since):.1f} packets/s (expect 6.1), {bad_packets} bad '
                   f'packets so far | ADC counts: {per_mic}', flush=True)
             count, since = 0, time.time()
-            loudest, max_lf = [0.0] * len(mics), [0.0] * len(mics)
+            loudest, max_lf, max_ratio = [0.0] * len(mics), [0.0] * len(mics), [0.0] * len(mics)
         yield heard
 
 # --- comparing two mics -------------------------------------------------------------------------
